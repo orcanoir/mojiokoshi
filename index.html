@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>写して文字メモ（端末内で読み取り）</title>
+<style>
+:root{--bg:#eef2f1;--paper:#fff;--ink:#17252a;--sub:#55686d;--line:#c9d5d4;--accent:#0b6e69;--on:#fff;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#111a1c;--paper:#1a2729;--ink:#e6eeed;--sub:#9db0b3;--line:#33464a;--accent:#5cc6bd;--on:#08201e;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+main{max-width:640px;margin:0 auto;padding:20px 16px 40px;display:flex;flex-direction:column;gap:14px}
+h1{margin:0;font-size:1.4rem}p{margin:0}#status{white-space:pre-line}
+.sub{color:var(--sub);font-size:.85rem}
+button,input[type=file],textarea{font:inherit;width:100%;border:1px solid var(--line);border-radius:10px;background:var(--paper);color:var(--ink);padding:12px}
+button{font-weight:600;cursor:pointer}
+button.main{background:var(--accent);border-color:var(--accent);color:var(--on)}
+button:disabled{opacity:.45;cursor:default}
+textarea{min-height:300px;resize:vertical}
+.row{display:flex;gap:8px}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <h1>写して文字メモ</h1>
+  <p class="sub">画像はこの端末のブラウザ内で読み取り、外部に送りません。読み取り用のプログラムと日本語データの入手にはインターネットを使います。</p>
+  <label>画像を選ぶ（複数可）
+    <input type="file" id="file" accept="image/*" multiple>
+  </label>
+  <label><input type="checkbox" id="vert"> 縦書きの文章</label>
+  <button class="main" id="run">文字を読み取る</button>
+  <p id="status" role="status">この表示が消えない場合は、プログラムが動いていません。</p>
+  <label for="out">読み取り結果（自由に直せます）</label>
+  <textarea id="out"></textarea>
+  <div class="row">
+    <button class="main" id="copy">コピーする</button>
+    <button id="save">テキストで保存</button>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $("status").textContent = t;
+let worker = null, lang = "", progress = "", stage = "開始前", detail = "";
+
+// 白黒化し、小さい画像は拡大。黒背景のスクショは反転する
+async function prepare(file) {
+  const bmp = await createImageBitmap(file);
+  let s = bmp.width < 1500 ? Math.min(2, 1500 / bmp.width) : 1;
+  s = Math.min(s, Math.sqrt(12e6 / (bmp.width * bmp.height)));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  const img = g.getImageData(0, 0, c.width, c.height), d = img.data;
+  let sum = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = .299 * d[i] + .587 * d[i + 1] + .114 * d[i + 2];
+    d[i] = d[i + 1] = d[i + 2] = v; sum += v;
+  }
+  if (sum / (d.length / 4) < 110)
+    for (let i = 0; i < d.length; i += 4) d[i] = d[i + 1] = d[i + 2] = 255 - d[i];
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+// 日本語の文字の間に入る余分な空白を取る
+const tidy = t => t.replace(/(?<=[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef])[ \t]+(?=[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef])/g, "").trim();
+
+$("run").onclick = async () => {
+  const files = [...$("file").files];
+  if (!files.length) return say("先に画像を選んでください。");
+  if (!window.Tesseract) return say("読み取りプログラムを取得できません。ネット接続を確認して開き直してください。");
+  $("run").disabled = true;
+  stage = "開始前"; detail = "";
+  try {
+    const want = $("vert").checked ? "jpn_vert" : "jpn+eng";
+    if (lang !== want) {
+      say("準備中…（初回はデータの取得に時間がかかります）");
+      if (worker) await worker.terminate();
+      worker = null; lang = "";
+      worker = await Tesseract.createWorker(want.split("+"), 1, {
+        errorHandler: err => { detail = String(err?.message || err || ""); },
+        logger: m => { stage = m.status; if (m.status === "recognizing text") say(`読み取り中… ${progress} ${Math.round(m.progress * 100)}%`); }
+      });
+      await worker.setParameters({ preserve_interword_spaces: "1", tessedit_pageseg_mode: want === "jpn_vert" ? "5" : "4" });
+      lang = want;
+    }
+    let empty = 0;
+    for (let i = 0; i < files.length; i++) {
+      progress = `${i + 1}/${files.length}枚目`;
+      say("読み取り中… " + progress);
+      const { data } = await worker.recognize(await prepare(files[i]));
+      const out = $("out");
+      const text = tidy(data.text);
+      if (!text) { empty++; continue; }
+      out.value += (out.value ? "\n\n" : "") + text;
+    }
+    $("file").value = "";
+    say(empty ? `${empty}枚は文字が見つかりませんでした。レシート部分を大きく切り抜いて試してください。` : "読み取りました。元の画像と見比べて直してください。");
+  } catch (e) {
+    say(`読み取れませんでした。
+段階: ${stage}
+内容: ${e?.message || e || detail || "読み取りプログラムを起動できません"}
+開き方: ${location.protocol}`);
+    lang = "";
+  }
+  $("run").disabled = false;
+};
+
+$("copy").onclick = async () => {
+  const out = $("out");
+  try { await navigator.clipboard.writeText(out.value); say("コピーしました。"); }
+  catch { out.select(); document.execCommand("copy"); say("全文を選択しました。貼り付けられない場合は手動でコピーしてください。"); }
+};
+$("save").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([$("out").value], { type: "text/plain;charset=utf-8" }));
+  a.download = "memo.txt";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+say(window.Tesseract ? "画像を選んでください。" : "読み取りプログラムを取得できません。ネット接続を確認してください。");
+</script>
+</body>
+</html>
